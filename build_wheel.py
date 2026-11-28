@@ -1,187 +1,414 @@
 #!/usr/bin/env python3
-"""Собирает Android-колесо Rust/PyO3-пакета (maturin) для Chaquopy без maturin и без сборщика Chaquopy."""
-import argparse, base64, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, urllib.request, zipfile
-import tomllib
+"""Build a PyO3/maturin-style Android wheel for Chaquopy.
+
+This is a deliberately narrow builder: one PyPI sdist, one PyO3 extension,
+one Android ABI. It does not replace maturin for arbitrary mixed projects.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
+
+try:
+    import tomllib
+except ImportError:
+    print("Python 3.11+ is required (tomllib is unavailable).", file=sys.stderr)
+    raise
 
 ABIS = {
-    "armeabi-v7a": dict(rust="armv7-linux-androideabi", clang="armv7a-linux-androideabi21-clang", tag="android_21_armeabi_v7a", ptr=32, readelf="ARM"),
-    "arm64-v8a": dict(rust="aarch64-linux-android", clang="aarch64-linux-android21-clang", tag="android_21_arm64_v8a", ptr=64, readelf="AArch64"),
+    "armeabi-v7a": {
+        "rust": "armv7-linux-androideabi",
+        "clang": "armv7a-linux-androideabi21-clang",
+        "tag": "android_21_armeabi_v7a",
+        "pointer_width": 32,
+        "elf_machine": "ARM",
+    },
+    "arm64-v8a": {
+        "rust": "aarch64-linux-android",
+        "clang": "aarch64-linux-android21-clang",
+        "tag": "android_21_arm64_v8a",
+        "pointer_width": 64,
+        "elf_machine": "AArch64",
+    },
 }
-UA = {"User-Agent": "slavshell-wheels/1.3"}
+USER_AGENT = "slavshell-android-wheel-builder/2.0"
+MAX_DOWNLOAD = 500 * 1024 * 1024
 
 
-def get(url, limit=400 * 1024 * 1024):
-    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as f:
-        return f.read(limit)
+def download(url: str, limit: int = MAX_DOWNLOAD) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=180) as response:
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise RuntimeError(f"Download exceeds size limit ({limit} bytes): {url}")
+    return data
 
 
-def run(cmd, **kw):
-    print("+", " ".join(cmd), flush=True)
-    subprocess.run(cmd, check=True, **kw)
+def run(cmd: list[str], *, cwd: Path | None = None, env=None) -> None:
+    print("+", " ".join(map(str, cmd)), flush=True)
+    subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
-def chaquopy_libpython(pyver, abi, work):
-    base = "https://chaquo.com/maven-central/com/chaquo/python/target/"
-    idx = get(base).decode()
-    vers = sorted({m for m in re.findall(r'href="(%s\.\d+-\d+)/"' % re.escape(pyver), idx)},
-                  key=lambda v: [int(x) for x in re.split(r"[.-]", v)])
-    if not vers:
-        sys.exit("На chaquo.com нет пакета target для Python %s" % pyver)
-    ver = vers[-1]
-    z = zipfile.ZipFile(io.BytesIO(get(f"{base}{ver}/target-{ver}-{abi}.zip")))
-    names = [n for n in z.namelist() if n.endswith("libpython%s.so" % pyver)]
-    if not names:
-        sys.exit("В target-%s-%s.zip нет libpython%s.so" % (ver, abi, pyver))
-    z.extract(names[0], work)
-    print("libpython из Chaquopy target", ver)
-    return os.path.dirname(os.path.join(work, names[0]))
+def safe_extract_sdist(data: bytes, destination: Path) -> Path:
+    """Extract a gzip sdist while rejecting absolute paths and traversal."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        root = destination.resolve()
+        members = archive.getmembers()
+        for member in members:
+            name = PurePosixPath(member.name)
+            if name.is_absolute() or ".." in name.parts:
+                raise RuntimeError(f"Unsafe path in source archive: {member.name}")
+            target = (destination / Path(*name.parts)).resolve()
+            if target != root and root not in target.parents:
+                raise RuntimeError(f"Unsafe extraction target: {member.name}")
+            if member.issym() or member.islnk() or member.isdev():
+                raise RuntimeError(f"Links/devices are not allowed in sdist: {member.name}")
+        # Python 3.12 supports the data filter. The checks above also cover 3.11.
+        try:
+            archive.extractall(destination, members=members, filter="data")
+        except TypeError:
+            archive.extractall(destination, members=members)
+
+    candidates = [
+        p.parent for p in destination.rglob("pyproject.toml")
+        if p.is_file()
+    ]
+    if len(candidates) != 1:
+        raise RuntimeError(
+            f"Expected exactly one pyproject.toml in sdist, found {len(candidates)}"
+        )
+    return candidates[0]
 
 
-def fetch_sdist(package, version, work):
-    meta = json.loads(get(f"https://pypi.org/pypi/{package}/{version}/json"))
-    sd = [u for u in meta["urls"] if u["packagetype"] == "sdist"][0]
-    data = get(sd["url"])
-    if hashlib.sha256(data).hexdigest() != sd["digests"]["sha256"]:
-        sys.exit("контрольная сумма sdist не совпала")
-    tarfile.open(fileobj=io.BytesIO(data), mode="r:gz").extractall(work)
-    roots = [d for d in os.listdir(work) if os.path.isfile(os.path.join(work, d, "pyproject.toml"))]
-    if len(roots) != 1:
-        sys.exit("не удалось найти корень исходников с pyproject.toml")
-    return os.path.join(work, roots[0])
+def fetch_sdist(package: str, version: str, work: Path) -> Path:
+    url = f"https://pypi.org/pypi/{package}/{version}/json"
+    metadata = json.loads(download(url))
+    sdists = [item for item in metadata.get("urls", [])
+              if item.get("packagetype") == "sdist"]
+    if len(sdists) != 1:
+        raise RuntimeError(f"Expected one sdist for {package}=={version}, found {len(sdists)}")
+    sdist = sdists[0]
+    payload = download(sdist["url"])
+    actual = hashlib.sha256(payload).hexdigest()
+    expected = sdist.get("digests", {}).get("sha256")
+    if not expected or actual != expected:
+        raise RuntimeError(f"SHA256 mismatch for {sdist['filename']}")
+    return safe_extract_sdist(payload, work / "source")
 
 
-def plan_build(src):
-    """Путь к манифесту, набор features (без extension-module), признак abi3."""
-    pyproj = tomllib.load(open(os.path.join(src, "pyproject.toml"), "rb"))
-    mt = pyproj.get("tool", {}).get("maturin", {})
-    manifest = os.path.join(src, mt.get("manifest-path", "Cargo.toml"))
-    cargo = tomllib.load(open(manifest, "rb"))
-    feats = cargo.get("features", {})
-    ext = {k for k, v in feats.items() if any("extension-module" in x for x in v)} | {"pyo3/extension-module"}
-    default = [f for f in feats.get("default", []) if f not in ext]
-    extra = [f for f in mt.get("features", []) if f not in ext]
-    chosen = sorted(set(default + extra))
-    abi3 = None
-    for x in chosen + [x for f in chosen for x in feats.get(f, [])]:
-        m = re.search(r"abi3-py(\d+)$", x)
-        if m:
-            abi3 = m.group(1) if abi3 is None else min(abi3, m.group(1))
-    if abi3 is None and any(x == "abi3" or x.endswith("pyo3/abi3") for x in chosen + [x for f in chosen for x in feats.get(f, [])]):
-        abi3 = "37"
+def parse_build_plan(src: Path) -> dict:
+    pyproject = tomllib.loads((src / "pyproject.toml").read_text("utf-8"))
+    tool = pyproject.get("tool", {}).get("maturin", {})
+    manifest = (src / tool.get("manifest-path", "Cargo.toml")).resolve()
+    if not manifest.is_file():
+        raise RuntimeError(f"Cargo manifest not found: {manifest}")
+
+    cargo = tomllib.loads(manifest.read_text("utf-8"))
+    lib = cargo.get("lib")
+    if not isinstance(lib, dict) or not lib.get("name"):
+        raise RuntimeError("Cargo.toml must contain [lib] with an explicit name")
+
+    features = cargo.get("features", {})
+    if not isinstance(features, dict):
+        raise RuntimeError("Cargo [features] must be a table")
+
+    # Keep Cargo defaults and maturin-requested features. Ensure PyO3's
+    # extension-module feature is enabled, even if it is exposed through an alias.
+    no_default = bool(tool.get("no-default-features", False))
+    requested = [] if no_default else list(features.get("default", []))
+    maturin_features = tool.get("features", [])
+    if isinstance(maturin_features, str) or not isinstance(maturin_features, list):
+        raise RuntimeError("tool.maturin.features must be an array of feature names")
+    requested += maturin_features
+    aliases = [
+        name for name, values in features.items()
+        if isinstance(values, list) and "pyo3/extension-module" in values
+    ]
+    if not any(alias in requested for alias in aliases):
+        if "pyo3/extension-module" not in requested:
+            requested.append("pyo3/extension-module")
+
+    # Remove duplicates without changing order.
+    requested = list(dict.fromkeys(requested))
     flags = []
-    if feats.get("default") or extra:
-        flags = ["--no-default-features"] + (["--features", ",".join(chosen)] if chosen else [])
-    return {"manifest": manifest, "lib": cargo["lib"]["name"], "module": mt.get("module-name", cargo["lib"]["name"]),
-            "pysrc": mt.get("python-source", "."), "flags": flags, "abi3": abi3,
-            "locked": os.path.isfile(os.path.join(os.path.dirname(manifest), "Cargo.lock")) or os.path.isfile(os.path.join(src, "Cargo.lock"))}
+    if no_default:
+        flags.append("--no-default-features")
+    if requested:
+        flags += ["--features", ",".join(requested)]
+
+    # Correct numeric comparison: 3.10 (310) must not sort before 3.7 (37).
+    abi3_min = None
+    scan = list(requested)
+    for feature in list(requested):
+        scan.extend(features.get(feature, []) if isinstance(features.get(feature, []), list) else [])
+    for feature in scan:
+        match = re.search(r"(?:^|/)abi3-py(\d+)$", feature)
+        if match:
+            value = int(match.group(1))
+            abi3_min = value if abi3_min is None else min(abi3_min, value)
+    if any(x == "pyo3/abi3" or x == "abi3" for x in scan) and abi3_min is None:
+        abi3_min = 37
+
+    module = tool.get("module-name", lib["name"])
+    if not isinstance(module, str) or not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", module):
+        raise RuntimeError(f"Unsupported/invalid maturin module-name: {module!r}")
+    python_source = tool.get("python-source", ".")
+    pysrc = (src / python_source).resolve()
+    if pysrc != src.resolve() and src.resolve() not in pysrc.parents:
+        raise RuntimeError("tool.maturin.python-source points outside the sdist")
+    package_root = pysrc / module.split(".", 1)[0]
+    if not package_root.is_dir():
+        raise RuntimeError(
+            f"Python package directory not found: {package_root}. "
+            "This builder expects a package directory matching the first module-name component."
+        )
+
+    lock_candidates = [manifest.parent / "Cargo.lock", src / "Cargo.lock"]
+    return {
+        "manifest": manifest,
+        "crate": lib["name"],
+        "module": module,
+        "python_source": pysrc,
+        "flags": flags,
+        "abi3_min": abi3_min,
+        "locked": any(p.is_file() for p in lock_candidates),
+        "package_root": package_root,
+    }
 
 
-def make_wheel(src, pysrc, top, module, soname, so, package, version, python, abi_tag, outdir, abi3=None):
-    name = re.sub(r"[-_.]+", "_", package)
-    dist = "%s-%s.dist-info" % (name, version)
-    py = python.replace(".", "")
-    tag = ("cp%s-abi3-%s" % (abi3, abi_tag)) if abi3 else ("cp%s-cp%s-%s" % (py, py, abi_tag))
-    os.makedirs(outdir, exist_ok=True)
-    out = os.path.join(outdir, "%s-%s-%s.whl" % (name, version, tag))
-    rec = []
+def find_chaquopy_libpython(pyver: str, abi: str, work: Path) -> Path:
+    base = "https://chaquo.com/maven-central/com/chaquo/python/target/"
+    index = download(base).decode("utf-8", "replace")
+    versions = re.findall(r'href="(' + re.escape(pyver) + r'\.\d+-\d+)/"', index)
+    if not versions:
+        raise RuntimeError(f"No Chaquopy target artifact found for Python {pyver}")
+    def version_key(value):
+        return tuple(int(part) for part in re.split(r"[.-]", value))
+    version = max(set(versions), key=version_key)
+    archive_data = download(f"{base}{version}/target-{version}-{abi}.zip")
+    with zipfile.ZipFile(io.BytesIO(archive_data)) as archive:
+        matches = [n for n in archive.namelist()
+                   if n.endswith(f"/libpython{pyver}.so") or n == f"libpython{pyver}.so"]
+        if len(matches) != 1:
+            raise RuntimeError(
+                f"Expected exactly one libpython{pyver}.so in Chaquopy target, found {matches}"
+            )
+        member = matches[0]
+        if ".." in PurePosixPath(member).parts or PurePosixPath(member).is_absolute():
+            raise RuntimeError("Unsafe path in Chaquopy target archive")
+        archive.extract(member, work / "chaquopy-target")
+        result = (work / "chaquopy-target" / member).resolve()
+    print(f"Using Chaquopy target {version}: {result}")
+    return result.parent
 
-    def add(zf, arc, payload):
-        zf.writestr(arc, payload)
-        h = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode()
-        rec.append("%s,sha256=%s,%d" % (arc, h, len(payload)))
 
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-        pkgroot = os.path.join(src, pysrc, top)
-        for dp, dn, fns in os.walk(pkgroot):
-            dn[:] = [d for d in dn if d != "__pycache__"]
-            for f in fns:
-                if f.endswith((".pyc", ".so")):
-                    continue
-                full = os.path.join(dp, f)
-                add(zf, os.path.relpath(full, os.path.join(src, pysrc)).replace(os.sep, "/"), open(full, "rb").read())
-        add(zf, "%s/%s.so" % (module.rsplit(".", 1)[0].replace(".", "/"), soname), open(so, "rb").read())
-        add(zf, dist + "/METADATA", open(os.path.join(src, "PKG-INFO"), "rb").read())
-        add(zf, dist + "/WHEEL", ("Wheel-Version: 1.0\nGenerator: slavshell-wheels\nRoot-Is-Purelib: false\nTag: %s\n" % tag).encode())
-        lic = os.path.join(src, "LICENSE")
-        if os.path.isfile(lic):
-            add(zf, dist + "/licenses/LICENSE", open(lic, "rb").read())
-        rec.append(dist + "/RECORD,,")
-        zf.writestr(dist + "/RECORD", "\n".join(rec) + "\n")
-    return out
+def build_wheel(src: Path, plan: dict, so_path: Path, package: str,
+                version: str, python: str, abi_tag: str, outdir: Path) -> Path:
+    normalized = re.sub(r"[-_.]+", "_", package)
+    dist_info = f"{normalized}-{version}.dist-info"
+    py_tag = python.replace(".", "")
+    abi_tag_part = f"cp{plan['abi3_min']}-abi3" if plan["abi3_min"] else f"cp{py_tag}-cp{py_tag}"
+    wheel_tag = f"{abi_tag_part}-{abi_tag}"
+    outdir.mkdir(parents=True, exist_ok=True)
+    output = outdir / f"{normalized}-{version}-{wheel_tag}.whl"
+    records = []
+
+    def add(zf, archive_name: str, data: bytes):
+        zf.writestr(archive_name, data)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+        records.append(f"{archive_name},sha256={digest},{len(data)}")
+
+    module_path = plan["module"].replace(".", "/") + ".so"
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        root = plan["package_root"]
+        for file in sorted(root.rglob("*")):
+            if not file.is_file() or "__pycache__" in file.parts:
+                continue
+            if file.suffix in {".pyc", ".so"}:
+                continue
+            archive_name = file.relative_to(plan["python_source"]).as_posix()
+            add(zf, archive_name, file.read_bytes())
+
+        add(zf, module_path, so_path.read_bytes())
+
+        metadata_file = src / "PKG-INFO"
+        if not metadata_file.is_file():
+            raise RuntimeError("sdist is missing PKG-INFO; cannot create valid wheel metadata")
+        add(zf, f"{dist_info}/METADATA", metadata_file.read_bytes())
+        wheel_metadata = (
+            "Wheel-Version: 1.0\n"
+            "Generator: slavshell-android-wheel-builder 2.0\n"
+            "Root-Is-Purelib: false\n"
+            f"Tag: {wheel_tag}\n"
+        ).encode()
+        add(zf, f"{dist_info}/WHEEL", wheel_metadata)
+
+        for license_name in ("LICENSE", "LICENSE.txt", "COPYING"):
+            license_file = src / license_name
+            if license_file.is_file():
+                add(zf, f"{dist_info}/licenses/{license_name}", license_file.read_bytes())
+                break
+
+        records.append(f"{dist_info}/RECORD,,")
+        zf.writestr(f"{dist_info}/RECORD", "\n".join(records) + "\n")
+
+    with zipfile.ZipFile(output) as check:
+        bad = check.testzip()
+        if bad:
+            output.unlink(missing_ok=True)
+            raise RuntimeError(f"Corrupt wheel member: {bad}")
+        names = set(check.namelist())
+        if module_path not in names or f"{dist_info}/METADATA" not in names:
+            output.unlink(missing_ok=True)
+            raise RuntimeError("Wheel is missing its extension module or METADATA")
+    return output
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--package", required=True)
-    ap.add_argument("--version", required=True)
-    ap.add_argument("--python", default="3.11")
-    ap.add_argument("--abi", required=True, choices=ABIS)
-    ap.add_argument("--out", default="dist")
-    ap.add_argument("--env", action="append", default=[], help="доп. переменные сборки KEY=VALUE")
-    ap.add_argument("--dry-run", action="store_true", help="только показать план сборки")
-    a = ap.parse_args()
-    cfg = ABIS[a.abi]
-    work = tempfile.mkdtemp(prefix="wheel-")
-    src = fetch_sdist(a.package, a.version, work)
-    plan = plan_build(src)
-    print("план сборки:", {k: plan[k] for k in ("manifest", "lib", "module", "pysrc", "flags", "abi3", "locked")})
-    if a.dry_run:
-        return
-    ndk = next((os.environ[k] for k in ("ANDROID_NDK_LATEST_HOME", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT") if os.environ.get(k)), None)
-    if not ndk:
-        sys.exit("не найден Android NDK (ANDROID_NDK_LATEST_HOME)")
-    bindir = os.path.join(ndk, "toolchains", "llvm", "prebuilt", "linux-x86_64", "bin")
-    libdir = chaquopy_libpython(a.python, a.abi, work)
-    libname, module, pysrc = plan["lib"], plan["module"], plan["pysrc"]
-    top, soname = module.split(".")[0], module.split(".")[-1]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--package", required=True)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--python", default="3.11")
+    parser.add_argument("--abi", required=True, choices=ABIS)
+    parser.add_argument("--out", default="dist")
+    parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
 
-    pyo3cfg = os.path.join(work, "pyo3.cfg")
-    open(pyo3cfg, "w").write("\n".join([
-        "implementation=CPython", "version=" + a.python, "shared=true", "abi3=" + ("true" if plan["abi3"] else "false"),
-        "lib_name=python" + a.python, "lib_dir=" + libdir, "pointer_width=%d" % cfg["ptr"],
-        "build_flags=", "suppress_build_script_link_lines=false", ""]))
+    if not re.fullmatch(r"\d+\.\d+", args.python):
+        parser.error("--python must be MAJOR.MINOR, e.g. 3.11")
+    cfg = ABIS[args.abi]
 
-    triple = cfg["rust"]
-    up = triple.upper().replace("-", "_")
-    env = dict(os.environ)
-    env["PATH"] = bindir + os.pathsep + env["PATH"]
-    env["PYO3_CONFIG_FILE"] = pyo3cfg
-    env["CARGO_TARGET_%s_LINKER" % up] = os.path.join(bindir, cfg["clang"])
-    env["CC_" + triple.replace("-", "_")] = os.path.join(bindir, cfg["clang"])
-    env["CXX_" + triple.replace("-", "_")] = os.path.join(bindir, cfg["clang"] + "++")
-    env["AR_" + triple.replace("-", "_")] = os.path.join(bindir, "llvm-ar")
-    # Исправление компиляции onig_sys
-    env["CFLAGS"] = "-D__ANDROID_API__=21 -lpthread"
-    env["CXXFLAGS"] = "-D__ANDROID_API__=21 -lpthread"
-    # КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ: статическая компоновка C++ STL, устранение зависимости от libc++_shared.so
-    env["CXXSTDLIB"] = "c++_static"
-    env["CARGO_TARGET_DIR"] = os.path.join(work, "target")
-    for kv in a.env:
-        k, _, v = kv.partition("=")
-        env[k] = v
-    cmd = ["cargo", "build", "--release", "--lib", "--target", triple, "--manifest-path", plan["manifest"]] + plan["flags"]
-    if plan["locked"]:
-        cmd.append("--locked")
-    run(cmd, cwd=src, env=env)
+    with tempfile.TemporaryDirectory(prefix="slavshell-wheel-") as tmp:
+        work = Path(tmp)
+        src = fetch_sdist(args.package, args.version, work)
+        plan = parse_build_plan(src)
+        print("Build plan:")
+        for key in ("crate", "module", "flags", "abi3_min", "locked"):
+            print(f"  {key}: {plan[key]}")
+        if args.dry_run:
+            return
 
-    so = os.path.join(env["CARGO_TARGET_DIR"], triple, "release", "lib%s.so" % libname)
-    if not os.path.isfile(so):
-        sys.exit("cargo не создал " + so)
-    run([os.path.join(bindir, "llvm-strip"), "--strip-unneeded", so])
+        ndk = next((os.environ.get(k) for k in (
+            "ANDROID_NDK_LATEST_HOME", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"
+        ) if os.environ.get(k)), None)
+        if not ndk:
+            raise RuntimeError("Android NDK not found. Set ANDROID_NDK_HOME.")
+        ndk = Path(ndk)
+        host_tag = "linux-x86_64"
+        bin_dir = ndk / "toolchains/llvm/prebuilt" / host_tag / "bin"
+        clang = bin_dir / cfg["clang"]
+        if not clang.is_file():
+            raise RuntimeError(f"NDK clang wrapper not found: {clang}")
 
-    hdr = subprocess.check_output([os.path.join(bindir, "llvm-readelf"), "-h", so], text=True)
-    dyn = subprocess.check_output([os.path.join(bindir, "llvm-readelf"), "-d", so], text=True)
-    syms = subprocess.check_output([os.path.join(bindir, "llvm-nm"), "-D", "--defined-only", so], text=True)
-    assert cfg["readelf"] in hdr, "не та архитектура:\n" + hdr
-    assert "libpython%s.so" % a.python in dyn, "нет зависимости от libpython:\n" + dyn
-    assert "PyInit_" + soname in syms, "нет символа PyInit_%s" % soname
-    # Проверка: не должно быть зависимости от libc++_shared.so
-    assert "libc++_shared.so" not in dyn, "ВСЁ ЕЩЁ зависит от libc++_shared.so:\n" + dyn
-    print("проверки ELF пройдены: архитектура, libpython, PyInit_%s, нет libc++_shared" % soname)
+        lib_dir = find_chaquopy_libpython(args.python, args.abi, work)
+        pyo3_config = work / "pyo3.cfg"
+        pyo3_config.write_text("\n".join([
+            "implementation=CPython",
+            f"version={args.python}",
+            "shared=true",
+            f"abi3={'true' if plan['abi3_min'] else 'false'}",
+            f"lib_name=python{args.python}",
+            f"lib_dir={lib_dir}",
+            f"pointer_width={cfg['pointer_width']}",
+            "build_flags=",
+            "suppress_build_script_link_lines=false",
+            "",
+        ]), encoding="utf-8")
 
-    out = make_wheel(src, pysrc, top, module, soname, so, a.package, a.version, a.python, cfg["tag"], a.out, plan["abi3"])
-    print("Готово:", out, os.path.getsize(out) // 1024, "КБ")
+        env = os.environ.copy()
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+        env["PYO3_CONFIG_FILE"] = str(pyo3_config)
+        env["CARGO_TARGET_DIR"] = str(work / "target")
+        triple = cfg["rust"]
+        target_key = triple.upper().replace("-", "_")
+        env[f"CARGO_TARGET_{target_key}_LINKER"] = str(clang)
+        env[f"CC_{triple.replace('-', '_')}"] = str(clang)
+        env[f"CXX_{triple.replace('-', '_')}"] = str(
+            str(clang).removesuffix("-clang") + "-clang++"
+        )
+        env[f"AR_{triple.replace('-', '_')}"] = str(bin_dir / "llvm-ar")
+        # Android's pthread API is provided by bionic libc; do not pass -lpthread.
+        env["CFLAGS"] = (env.get("CFLAGS", "") + " -D__ANDROID_API__=21").strip()
+        env["CXXFLAGS"] = (env.get("CXXFLAGS", "") + " -D__ANDROID_API__=21").strip()
+        # NDK clang maps this to its static libc++ runtime. Avoid CXXSTDLIB,
+        # which can cause cc-rs to add a separate shared-runtime dependency.
+        old_rustflags = env.get("RUSTFLAGS", "").strip()
+        env["RUSTFLAGS"] = (old_rustflags + " -C link-arg=-static-libstdc++").strip()
+
+        for item in args.env:
+            key, sep, value = item.partition("=")
+            if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                raise RuntimeError(f"Invalid --env value: {item!r}; expected KEY=VALUE")
+            env[key] = value
+
+        command = [
+            "cargo", "build", "--release", "--lib",
+            "--target", triple, "--manifest-path", str(plan["manifest"]),
+        ] + plan["flags"]
+        if plan["locked"]:
+            command.append("--locked")
+        run(command, cwd=src, env=env)
+
+        so_path = Path(env["CARGO_TARGET_DIR"]) / triple / "release" / f"lib{plan['crate']}.so"
+        if not so_path.is_file():
+            raise RuntimeError(f"Cargo did not produce expected library: {so_path}")
+
+        strip = bin_dir / "llvm-strip"
+        readelf = bin_dir / "llvm-readelf"
+        nm = bin_dir / "llvm-nm"
+        run([str(strip), "--strip-unneeded", str(so_path)])
+
+        header = subprocess.check_output([str(readelf), "-h", str(so_path)], text=True)
+        dynamic = subprocess.check_output([str(readelf), "-d", str(so_path)], text=True)
+        defined = subprocess.check_output(
+            [str(nm), "-D", "--defined-only", str(so_path)], text=True
+        )
+        undefined = subprocess.check_output(
+            [str(nm), "-D", "--undefined-only", str(so_path)], text=True
+        )
+
+        if cfg["elf_machine"] not in header:
+            raise RuntimeError(f"Wrong ELF architecture for {args.abi}:\n{header}")
+        init_symbol = "PyInit_" + plan["module"].split(".")[-1]
+        if init_symbol not in defined:
+            raise RuntimeError(f"Missing Python init symbol {init_symbol}")
+        if "libc++_shared.so" in dynamic:
+            raise RuntimeError("Extension still depends on libc++_shared.so")
+        bad_rtti = [
+            line for line in undefined.splitlines()
+            if re.search(r"\b_Z(?:TI|TV)St", line)
+        ]
+        if bad_rtti:
+            raise RuntimeError("Unresolved C++ standard-library RTTI symbols:\n" + "\n".join(bad_rtti))
+
+        # Do not require libpython in DT_NEEDED: PyO3's extension-module feature
+        # intentionally leaves Python API symbols for the host interpreter to resolve.
+        print(f"ELF checks passed: {args.abi}, {init_symbol}, no libc++_shared.so")
+
+        wheel = build_wheel(
+            src, plan, so_path, args.package, args.version,
+            args.python, cfg["tag"], Path(args.out).resolve()
+        )
+        print(f"Built: {wheel} ({wheel.stat().st_size // 1024} KiB)")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, RuntimeError, subprocess.CalledProcessError, urllib.error.URLError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)

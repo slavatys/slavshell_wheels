@@ -11,7 +11,7 @@ ABIS = {
     "armeabi-v7a": dict(rust="armv7-linux-androideabi", clang="armv7a-linux-androideabi21-clang", tag="android_21_armeabi_v7a", ptr=32, readelf="ARM"),
     "arm64-v8a": dict(rust="aarch64-linux-android", clang="aarch64-linux-android21-clang", tag="android_21_arm64_v8a", ptr=64, readelf="AArch64"),
 }
-UA = {"User-Agent": "slavshell-wheels/1.1"}
+UA = {"User-Agent": "slavshell-wheels/1.2"}
 
 
 def get(url, limit=400 * 1024 * 1024):
@@ -156,6 +156,9 @@ def main():
     env["CC_" + triple.replace("-", "_")] = os.path.join(bindir, cfg["clang"])
     env["CXX_" + triple.replace("-", "_")] = os.path.join(bindir, cfg["clang"] + "++")
     env["AR_" + triple.replace("-", "_")] = os.path.join(bindir, "llvm-ar")
+    # КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ: передаём флаги C++ компилятору для onig_sys / tokenizers
+    env["CFLAGS"] = "-D__ANDROID_API__=21 -lpthread"
+    env["CXXFLAGS"] = "-D__ANDROID_API__=21 -lpthread"
     env["CARGO_TARGET_DIR"] = os.path.join(work, "target")
     for kv in a.env:
         k, _, v = kv.partition("=")

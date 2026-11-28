@@ -39,6 +39,16 @@ jobs:
           for kv in $EXTRA_ENV; do args+=(--env "$kv"); done
           python build_wheel.py --package "${{ inputs.package }}" --version "${{ inputs.version }}" \
             --python "${{ inputs.python }}" --abi "${{ matrix.abi }}" --out dist "${args[@]}"
+      - name: Verify no libc++_shared dependency
+        run: |
+          SO=$(find . -name "tokenizers.so" | head -1)
+          NEEDED=$(readelf -d "$SO" | grep NEEDED || true)
+          echo "$NEEDED"
+          if echo "$NEEDED" | grep -q "libc++_shared"; then
+            echo "ERROR: libc++_shared.so still in NEEDED"
+            exit 1
+          fi
+          echo "OK: no libc++_shared dependency"
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.abi }}

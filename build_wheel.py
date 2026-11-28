@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Собирает Android-колесо Rust/PyO3-пакета (maturin) для Chaquopy без maturin и без сборщика Chaquopy.
-
-Схема: исходники с PyPI -> PYO3_CONFIG_FILE (описание целевого Python без интерпретатора) -> cargo build с линкером
-из Android NDK и libpython из пакета Chaquopy -> сборка колеса вручную с платформенным тегом android_21_<abi>.
-Читает pyproject.toml так же, как maturin: manifest-path, python-source, module-name, features, abi3."""
+"""Собирает Android-колесо Rust/PyO3-пакета (maturin) для Chaquopy без maturin и без сборщика Chaquopy."""
 import argparse, base64, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, urllib.request, zipfile
 import tomllib
 
@@ -11,7 +7,7 @@ ABIS = {
     "armeabi-v7a": dict(rust="armv7-linux-androideabi", clang="armv7a-linux-androideabi21-clang", tag="android_21_armeabi_v7a", ptr=32, readelf="ARM"),
     "arm64-v8a": dict(rust="aarch64-linux-android", clang="aarch64-linux-android21-clang", tag="android_21_arm64_v8a", ptr=64, readelf="AArch64"),
 }
-UA = {"User-Agent": "slavshell-wheels/1.2"}
+UA = {"User-Agent": "slavshell-wheels/1.3"}
 
 
 def get(url, limit=400 * 1024 * 1024):
@@ -74,7 +70,6 @@ def plan_build(src):
         abi3 = "37"
     flags = []
     if feats.get("default") or extra:
-        # extension-module отключаем: на Android расширение должно явно линковаться с libpython
         flags = ["--no-default-features"] + (["--features", ",".join(chosen)] if chosen else [])
     return {"manifest": manifest, "lib": cargo["lib"]["name"], "module": mt.get("module-name", cargo["lib"]["name"]),
             "pysrc": mt.get("python-source", "."), "flags": flags, "abi3": abi3,
@@ -82,7 +77,6 @@ def plan_build(src):
 
 
 def make_wheel(src, pysrc, top, module, soname, so, package, version, python, abi_tag, outdir, abi3=None):
-    """Собирает колесо вручную: python-пакет из исходников + нативная библиотека + dist-info с RECORD."""
     name = re.sub(r"[-_.]+", "_", package)
     dist = "%s-%s.dist-info" % (name, version)
     py = python.replace(".", "")
@@ -156,9 +150,11 @@ def main():
     env["CC_" + triple.replace("-", "_")] = os.path.join(bindir, cfg["clang"])
     env["CXX_" + triple.replace("-", "_")] = os.path.join(bindir, cfg["clang"] + "++")
     env["AR_" + triple.replace("-", "_")] = os.path.join(bindir, "llvm-ar")
-    # КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ: передаём флаги C++ компилятору для onig_sys / tokenizers
+    # Исправление компиляции onig_sys
     env["CFLAGS"] = "-D__ANDROID_API__=21 -lpthread"
     env["CXXFLAGS"] = "-D__ANDROID_API__=21 -lpthread"
+    # КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ: статическая компоновка C++ STL, устранение зависимости от libc++_shared.so
+    env["CXXSTDLIB"] = "c++_static"
     env["CARGO_TARGET_DIR"] = os.path.join(work, "target")
     for kv in a.env:
         k, _, v = kv.partition("=")
@@ -179,9 +175,9 @@ def main():
     assert cfg["readelf"] in hdr, "не та архитектура:\n" + hdr
     assert "libpython%s.so" % a.python in dyn, "нет зависимости от libpython:\n" + dyn
     assert "PyInit_" + soname in syms, "нет символа PyInit_%s" % soname
-    print("проверки ELF пройдены: архитектура, libpython, PyInit_%s" % soname)
-    if "libc++_shared.so" in dyn:
-        print("ВНИМАНИЕ: библиотека требует libc++_shared.so, на телефоне её может не быть")
+    # Проверка: не должно быть зависимости от libc++_shared.so
+    assert "libc++_shared.so" not in dyn, "ВСЁ ЕЩЁ зависит от libc++_shared.so:\n" + dyn
+    print("проверки ELF пройдены: архитектура, libpython, PyInit_%s, нет libc++_shared" % soname)
 
     out = make_wheel(src, pysrc, top, module, soname, so, a.package, a.version, a.python, cfg["tag"], a.out, plan["abi3"])
     print("Готово:", out, os.path.getsize(out) // 1024, "КБ")

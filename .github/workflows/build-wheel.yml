@@ -11,6 +11,9 @@ on:
       python:
         description: "Версия Python в Chaquopy"
         default: "3.11"
+      env:
+        description: "Доп. переменные сборки KEY=VALUE через пробел (необязательно)"
+        default: ""
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -29,10 +32,13 @@ jobs:
           rustup target add armv7-linux-androideabi aarch64-linux-android
           rustc --version
       - name: Build wheel
-        run: >
-          python build_wheel.py
-          --package "${{ inputs.package }}" --version "${{ inputs.version }}"
-          --python "${{ inputs.python }}" --abi "${{ matrix.abi }}" --out dist
+        env:
+          EXTRA_ENV: ${{ inputs.env }}
+        run: |
+          args=()
+          for kv in $EXTRA_ENV; do args+=(--env "$kv"); done
+          python build_wheel.py --package "${{ inputs.package }}" --version "${{ inputs.version }}" \
+            --python "${{ inputs.python }}" --abi "${{ matrix.abi }}" --out dist "${args[@]}"
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.abi }}

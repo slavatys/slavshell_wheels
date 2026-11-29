@@ -837,9 +837,17 @@ def main():
             ""
         ).strip()
 
+        # cc-rs by default links C++ deps against libc++_shared.so on Android.
+        # -static-libstdc++ is ignored here (cargo links through the C driver),
+        # so ask cc-rs for the static libc++ explicitly. libc++abi must follow it.
+        env.setdefault(
+            f"CXXSTDLIB_{triple.replace('-', '_')}",
+            "c++_static"
+        )
+
         env["RUSTFLAGS"] = (
             old_rustflags
-            + " -C link-arg=-static-libstdc++"
+            + " -C link-arg=-lc++abi"
         ).strip()
 
         for item in args.env:

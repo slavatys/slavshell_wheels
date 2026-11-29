@@ -14,13 +14,15 @@ on:
         default: "0.21.4"
         type: string
       python:
-        description: "Chaquopy Python MAJOR.MINOR"
+        description: "Python version supplied by Chaquopy"
         required: true
         default: "3.11"
         type: choice
-        options: ["3.10", "3.11", "3.12"]
+        options:
+          - "3.10"
+          - "3.11"
       env:
-        description: "Optional build environment KEY=VALUE pairs separated by spaces"
+        description: "Optional build variables: KEY=VALUE KEY2=VALUE2"
         required: false
         default: ""
         type: string
@@ -30,14 +32,14 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ inputs.package }} (${{ matrix.abi }})
-    # Chaquopy supports armeabi-v7a only through Python 3.11.
-    if: matrix.abi != 'armeabi-v7a' || inputs.python != '3.12'
+    name: Build ${{ inputs.package }} ${{ inputs.version }} (${{ matrix.abi }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        abi: [armeabi-v7a, arm64-v8a]
+        abi:
+          - armeabi-v7a
+          - arm64-v8a
 
     steps:
       - name: Checkout
@@ -54,33 +56,47 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install Android NDK
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install pinned NDK
+      - name: Install Android NDK
+        shell: bash
         run: |
+          set -euo pipefail
           sdkmanager "ndk;27.2.12479018"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          echo "$ANDROID_SDK_ROOT/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "${ANDROID_SDK_ROOT}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust target
+        shell: bash
+        env:
+          ABI: ${{ matrix.abi }}
         run: |
+          set -euo pipefail
           rustup toolchain install stable --profile minimal
           rustup default stable
-          rustup target add "${{ matrix.abi == 'armeabi-v7a' && 'armv7-linux-androideabi' || 'aarch64-linux-android' }}"
+          if [[ "$ABI" == "armeabi-v7a" ]]; then
+            rustup target add armv7-linux-androideabi
+          else
+            rustup target add aarch64-linux-android
+          fi
           rustc --version
           cargo --version
 
       - name: Build wheel
+        shell: bash
         env:
           PACKAGE: ${{ inputs.package }}
           VERSION: ${{ inputs.version }}
           PYTHON_VERSION: ${{ inputs.python }}
-          EXTRA_ENV: ${{ inputs.env }}
           ABI: ${{ matrix.abi }}
+          EXTRA_ENV: ${{ inputs.env }}
         run: |
+          set -euo pipefail
           args=()
-          for kv in $EXTRA_ENV; do args+=(--env "$kv"); done
+          for value in $EXTRA_ENV; do
+            args+=(--env "$value")
+          done
           python build_wheel.py \
             --package "$PACKAGE" \
             --version "$VERSION" \
@@ -89,31 +105,42 @@ jobs:
             --out dist \
             "${args[@]}"
 
-      - name: Verify wheel archive
+      - name: Verify wheel
+        shell: bash
         env:
           ABI: ${{ matrix.abi }}
         run: |
           set -euo pipefail
           shopt -s nullglob
           wheels=(dist/*.whl)
-          test "${#wheels[@]}" -eq 1
-          mkdir -p wheel-check
+          if [[ "${#wheels[@]}" -ne 1 ]]; then
+            echo "Expected exactly one wheel, found ${#wheels[@]}"
+            exit 1
+          fi
+
+          python -m zipfile -t "${wheels[0]}"
+          rm -rf wheel-check
+          mkdir wheel-check
           python -m zipfile -e "${wheels[0]}" wheel-check
+
           mapfile -t extensions < <(find wheel-check -type f -name '*.so')
-          test "${#extensions[@]}" -eq 1
+          if [[ "${#extensions[@]}" -ne 1 ]]; then
+            echo "Expected exactly one native extension, found ${#extensions[@]}"
+            exit 1
+          fi
+
           SO="${extensions[0]}"
-          echo "Checking $SO"
           NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           "$NDK_BIN/llvm-readelf" -h "$SO"
           "$NDK_BIN/llvm-readelf" -d "$SO"
+          "$NDK_BIN/llvm-nm" -D --defined-only "$SO" | grep 'PyInit_'
+
           if "$NDK_BIN/llvm-readelf" -d "$SO" | grep -q 'libc++_shared.so'; then
-            echo "Unexpected libc++_shared.so dependency"
+            echo "ERROR: libc++_shared.so dependency found"
             exit 1
           fi
-          "$NDK_BIN/llvm-nm" -D --defined-only "$SO" | grep 'PyInit_'
-          python -m zipfile -t "${wheels[0]}"
 
-      - name: Upload wheel
+      - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.abi }}
@@ -122,16 +149,18 @@ jobs:
           retention-days: 14
 
   release:
+    name: Publish GitHub release
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - name: Download wheels
+      - name: Download all wheels
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Publish GitHub release
+      - name: Publish release assets
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE: ${{ inputs.package }}
@@ -142,13 +171,20 @@ jobs:
           TAG="${PACKAGE}-${VERSION}"
           shopt -s nullglob
           wheels=(dist/*.whl)
-          test "${#wheels[@]}" -ge 1
+          if [[ "${#wheels[@]}" -lt 1 ]]; then
+            echo "No wheel artifacts were downloaded"
+            exit 1
+          fi
+
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${wheels[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" "${wheels[@]}" \
+              --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" "${wheels[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               --title "$TAG" \
               --notes "Android wheels for Chaquopy Python ${PYTHON_VERSION}."
           fi
-          echo "Release assets: https://github.com/${GITHUB_REPOSITORY}/releases/expanded_assets/${TAG}"
+
+          echo "Release assets:"
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases/expanded_assets/${TAG}"
